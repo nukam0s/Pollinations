@@ -137,7 +137,7 @@ conf.registerChannelValue(
     "context_lines",
     registry.Integer(
         25,
-        _("""Number of recent chat lines to use as context (0 to disable)"""),
+        _("""Number of recent chat lines to use as context (0 to disable; values above 100 are capped)"""),
     ),
 )
 

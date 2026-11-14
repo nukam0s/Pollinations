@@ -59,7 +59,7 @@ All settings can be configured per-channel using:
 | `text_model` | "openai" | Primary text model for chat completions (see [Recommended models](#recommended-models)) |
 | `text_fallback_model` | "openai-fast" | Space-separated list of fallback models tried when the primary fails persistently (429/5xx) |
 | `text_timeout` | 30 | Timeout in seconds for text generation requests |
-| `context_lines` | 50 | Number of recent messages to include as context |
+| `context_lines` | 25 | Number of recent messages to include as context |
 | `nick_include` | True | Include user's nickname in the prompt |
 | `nick_strip` | True | Remove bot's nickname from responses |
 | `nick_prefix` | False | Prefix responses with user's nickname |
@@ -89,12 +89,12 @@ All settings can be configured per-channel using:
 | `image_width` | 1024 | Image width in pixels |
 | `image_height` | 1024 | Image height in pixels |
 | `image_model` | "flux" | AI model to use for generation |
-| `image_enhance` | True | Enable image enhancement |
-| `image_nologo` | True | Remove Pollinations watermark |
-| `image_private` | True | Make images private |
+| `image_enhance` | False | Enable image enhancement |
+| `image_nologo` | False | Remove Pollinations watermark |
+| `image_private` | False | Make images private |
 | `image_safe` | False | Enable safe content filtering |
 | `negative_prompt` | "" | What to avoid in generated images |
-| `shorten_urls` | True | Use is.gd to shorten image URLs |
+| `shorten_urls` | False | Use is.gd to shorten image URLs |
 
 ## Configuration Examples
 
@@ -164,7 +164,7 @@ Set probability (50% chance to respond):
 3. Uses the entire message as input (not just the trigger word)
 4. Respects probability setting and minimum reply interval to avoid spam
 5. Supports `$botnick` placeholder to use bot's actual nickname
-6. Limits concurrent requests to prevent overload (semaphore of 5; pending queue capped at 10 per channel)
+6. Limits active API requests to 5 and caps the automatic-reply submission queue at 10 globally; excess requests are rejected with a throttled notice
 
 ### Image Generation
 1. Takes user prompt and combines with configured parameters
@@ -232,7 +232,7 @@ See [Recommended models](#recommended-models) for suggested primary/fallback com
 - Default text timeout is 30 seconds (`text_timeout`); image timeout is 60 seconds
 - Reduce `context_lines` if context reading is slow
 - Check `min_reply_interval` to reduce auto-reply frequency
-- The plugin limits concurrent requests to prevent overload (semaphore 5, pending queue max 10)
+- The plugin limits active API requests to 5; the automatic-reply pending queue is capped at 10 globally
 
 ### Debug Information
 
@@ -254,8 +254,8 @@ To reload the plugin after changes:
 ## Performance & Stability
 
 The plugin includes several safeguards to prevent IRC ping timeouts:
-- **Request limiting**: Maximum 5 concurrent text generation requests (single semaphore acquire per request)
-- **Pending queue**: When the semaphore is full, requests are queued (max 10 per channel). When the queue is also full, a throttled notice is sent (once per 30 seconds per channel) instead of silently dropping
+- **Request limiting**: Maximum 5 concurrent chat and image requests via the shared `active_requests` pool; model-list lookups use a separate 3-slot `model_requests` pool
+- **Pending queue**: Automatic trigger replies use a plugin-wide queue capped at 10 submitted tasks; requests beyond the cap are dropped with a notice throttled per channel (once per 30 seconds). Limnoria-dispatched command threads are separately bounded in their API work by the shared semaphore
 - **Timeouts**: 30-second default for text, 60-second for image generation
 - **Thread management**: Controlled shutdown of background threads
 - **Rate limiting**: Minimum interval between auto-replies per channel
@@ -285,7 +285,7 @@ The plugin includes several safeguards to prevent IRC ping timeouts:
 - When all retries are exhausted (RetryError), the bot replies with: *"The AI service is overloaded right now, please try again in a moment."* instead of a bare "Network error."
 
 ### Queue-full notice
-- When the pending queue (max 10 per channel) is full, the bot sends a throttled notice (at most once every 30 seconds per channel) so users know their request was not silently dropped
+- When the automatic-reply pending queue (max 10 globally) is full, the bot sends a throttled notice (at most once every 30 seconds per channel) so users know their request was not silently dropped
 
 ### Per-attempt telemetry
 Each text attempt is logged with:

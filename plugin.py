@@ -6,12 +6,22 @@ import requests
 import random
 import time
 import os
+import gzip
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from collections import deque
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import threading
 from supybot import ircmsgs
+
+
+MAX_CONTEXT_LINES = 100
+MAX_TAIL_BYTES = 512 * 1024
+TAIL_CHUNK_SIZE = 8 * 1024
+MAX_CONTEXT_CACHE_ENTRIES = 256
+MAX_DROP_NOTICE_ENTRIES = 256
+MAX_TRIGGER_CACHE_ENTRIES = 256
+MAX_ERROR_BODY_BYTES = 300
 
 _ = PluginInternationalization("Pollinations")
 
@@ -48,15 +58,23 @@ class Pollinations(callbacks.Plugin):
         self.pending = 0
         self.pending_lock = threading.Lock()
         self.dict_lock = threading.Lock()
-        self.max_pending = 10  
+        self._model_cache_lock = threading.Lock()
+        self.max_pending = 10
         self.last_reply_time = {}
         self.cleanup_interval = 3600
         self.last_cleanup = time.time()
-        self.context_cache = {}
+        self.context_cache = OrderedDict()
         self.context_cache_ttl = 90
+        # Admission control caps simultaneous chat/image HTTP work. Limnoria may
+        # dispatch command callbacks on its own threads; work is rejected quickly
+        # rather than creating plugin-owned task queues.
         self.active_requests = threading.Semaphore(5)
-        self._last_drop_notice = {}
+        # Separate, smaller admission pool for lightweight model-list lookups so
+        # long-running chat/image requests cannot starve the models command.
+        self.model_requests = threading.Semaphore(3)
+        self._last_drop_notice = OrderedDict()
         self._drop_notice_interval = 30
+        self._trigger_cache = OrderedDict()
         self._text_models_cache = None  # (timestamp, set_of_names) or None
         self._text_models_cache_ttl = 600  # 10 minutes
         
@@ -87,28 +105,27 @@ class Pollinations(callbacks.Plugin):
                 self.last_reply_time = {k: v for k, v in self.last_reply_time.items() if v > cutoff}
                 self.last_cleanup = now
                 
-        for word in trigger_words:
-            processed_word = word.replace("_", " ").replace("$botnick", irc.nick)
-            if word.startswith('*') and word.endswith('*'):
-                pattern = re.escape(processed_word.strip('*'))
-            elif word.endswith('*'):
-                pattern = r'^' + re.escape(processed_word.rstrip('*'))
-            elif word.startswith('*'):
-                pattern = re.escape(processed_word.lstrip('*')) + r'$'
-            else:
-                pattern = r'^' + re.escape(processed_word) + r'$'
-            if re.search(pattern, message, re.IGNORECASE):
+        for pattern in self._compile_triggers(msg.channel, trigger_words, irc.nick):
+            if pattern.search(message):
                 probability = self.registryValue("trigger_probability", msg.channel)
                 if random.random() <= probability:
                     with self.pending_lock:
                         if self.pending >= self.max_pending:
                             now_drop = time.time()
+                            cutoff = now_drop - self._drop_notice_interval
+                            for channel, timestamp in list(self._last_drop_notice.items()):
+                                if timestamp < cutoff:
+                                    self._last_drop_notice.pop(channel, None)
                             last_drop = self._last_drop_notice.get(msg.channel, 0)
                             if now_drop - last_drop >= self._drop_notice_interval:
                                 self._last_drop_notice[msg.channel] = now_drop
+                                self._last_drop_notice.move_to_end(msg.channel)
+                                while len(self._last_drop_notice) > MAX_DROP_NOTICE_ENTRIES:
+                                    self._last_drop_notice.popitem(last=False)
                                 irc.reply("Queue is full, request dropped. Please try again shortly.", prefixNick=False, to=msg.channel)
                             return
                         self.pending += 1
+
                     def _run():
                         try:
                             text = message
@@ -119,35 +136,84 @@ class Pollinations(callbacks.Plugin):
                         finally:
                             with self.pending_lock:
                                 self.pending -= 1
-                    self.executor.submit(_run)
+
+                    try:
+                        self.executor.submit(_run)
+                    except RuntimeError:
+                        with self.pending_lock:
+                            self.pending -= 1
                     break
     
     @staticmethod
-    def tail_lines(path, n):
+    def _bounded_context_lines(value):
+        """Normalize configured history size to a safe inclusive range."""
         try:
+            return max(0, min(int(value), MAX_CONTEXT_LINES))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def tail_lines(path, n):
+        """Return up to ``n`` complete trailing lines from a log file.
+
+        The backward scan reads at most ``MAX_TAIL_BYTES`` from the end of the
+        file, so the result may contain fewer than ``n`` lines — or be empty —
+        when the bounded suffix starts in the middle of a line or the file is
+        smaller than the requested tail.
+        """
+        try:
+            n = Pollinations._bounded_context_lines(n)
+            if n == 0:
+                return []
+
             with open(path, "rb") as f:
                 f.seek(0, 2)
-                size = f.tell()
+                remaining = f.tell()
+                chunks = []
+                total_read = 0
+                newline_count = 0
+                # Reserve one byte from the cap for checking whether the
+                # bounded suffix starts in the middle of a line.
+                data_read_limit = max(0, MAX_TAIL_BYTES - 1)
 
-                block_size = n * 150
-                max_size = 524288
+                while remaining > 0 and total_read < data_read_limit:
+                    read_size = min(
+                        TAIL_CHUNK_SIZE,
+                        remaining,
+                        data_read_limit - total_read,
+                    )
+                    remaining -= read_size
+                    f.seek(remaining)
+                    chunk = f.read(read_size)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total_read += len(chunk)
+                    newline_count += chunk.count(b"\n")
+                    # One extra delimiter ensures a possible partial first line
+                    # can be discarded without losing a requested complete line.
+                    if newline_count > n:
+                        break
 
-                if size > max_size:
-                    size = max_size
-                
-                if size < block_size:
-                    f.seek(0)
-                else:
-                    f.seek(size - block_size)
-                    f.readline()  
-                
-                lines = [line.decode("utf-8", errors="ignore").rstrip() for line in f]
-                return lines[-n:] if len(lines) > n else lines
+                data = b"".join(reversed(chunks))
+                lines = data.splitlines()
+                if remaining > 0 and lines:
+                    f.seek(remaining - 1)
+                    starts_at_line_boundary = f.read(1) == b"\n"
+                    if not starts_at_line_boundary:
+                        lines = lines[1:]
+                return [
+                    line.decode("utf-8", errors="ignore").rstrip()
+                    for line in lines[-n:]
+                ]
         except Exception:
             return []
     
     def _read_context(self, irc, channel, context_lines):
         try:
+            context_lines = self._bounded_context_lines(context_lines)
+            if context_lines == 0:
+                return ""
             start_time = time.time()
             timeout = 3.5
             log_dir = conf.supybot.directories.log()
@@ -176,6 +242,40 @@ class Pollinations(callbacks.Plugin):
         except Exception:
             return ""
 
+    def _compile_triggers(self, channel, trigger_words, botnick):
+        """Return cached compiled trigger patterns for the current config."""
+        signature = (channel, tuple(trigger_words), botnick)
+        with self.dict_lock:
+            cached = self._trigger_cache.get(signature)
+            if cached is not None:
+                self._trigger_cache.move_to_end(signature)
+                return cached
+
+        patterns = []
+        for raw_word in signature[1]:
+            word = str(raw_word)
+            processed_word = word.replace("_", " ").replace("$botnick", botnick)
+            if word.startswith("*") and word.endswith("*"):
+                expression = re.escape(processed_word.strip("*"))
+            elif word.endswith("*"):
+                expression = r"^" + re.escape(processed_word.rstrip("*"))
+            elif word.startswith("*"):
+                expression = re.escape(processed_word.lstrip("*")) + r"$"
+            else:
+                expression = r"^" + re.escape(processed_word) + r"$"
+            patterns.append(re.compile(expression, re.IGNORECASE))
+
+        compiled = tuple(patterns)
+        with self.dict_lock:
+            current = self._trigger_cache.get(signature)
+            if current is not None:
+                self._trigger_cache.move_to_end(signature)
+                return current
+            self._trigger_cache[signature] = compiled
+            while len(self._trigger_cache) > MAX_TRIGGER_CACHE_ENTRIES:
+                self._trigger_cache.popitem(last=False)
+        return compiled
+    
     def _get_valid_text_models(self):
         """Return a set of valid text model names, cached for 10 minutes.
 
@@ -183,31 +283,38 @@ class Pollinations(callbacks.Plugin):
         Returns None on any failure (failures are NOT cached).
         """
         now = time.time()
-        if self._text_models_cache is not None:
-            cached_ts, cached_set = self._text_models_cache
-            if now - cached_ts < self._text_models_cache_ttl:
-                return cached_set
+        with self._model_cache_lock:
+            if self._text_models_cache is not None:
+                cached_ts, cached_set = self._text_models_cache
+                if now - cached_ts < self._text_models_cache_ttl:
+                    return cached_set
 
         try:
             response = self.session.get(
                 "https://gen.pollinations.ai/text/models", timeout=10
             )
-            if response.status_code == 200:
-                data = response.json()
-                if isinstance(data, list):
-                    names = set()
-                    for m in data:
-                        if isinstance(m, dict):
-                            if m.get("name"):
-                                names.add(m["name"])
-                            if m.get("id"):
-                                names.add(m["id"])
-                            names.update(m.get("aliases") or [])
-                        elif isinstance(m, str):
-                            names.add(m)
-                    if names:
-                        self._text_models_cache = (now, names)
-                        return names
+            try:
+                if response.status_code == 200:
+                    data = response.json()
+                    if isinstance(data, list):
+                        names = set()
+                        for m in data:
+                            if isinstance(m, dict):
+                                if m.get("name"):
+                                    names.add(m["name"])
+                                if m.get("id"):
+                                    names.add(m["id"])
+                                names.update(m.get("aliases") or [])
+                            elif isinstance(m, str):
+                                names.add(m)
+                        if names:
+                            with self._model_cache_lock:
+                                self._text_models_cache = (time.time(), names)
+                            return names
+            finally:
+                close = getattr(response, "close", None)
+                if close is not None:
+                    close()
         except Exception:
             pass
         return None
@@ -280,24 +387,44 @@ class Pollinations(callbacks.Plugin):
                 text = "%s: %s" % (msg.nick, text)
             
             prompt = self.registryValue("prompt", msg.channel).replace("$botnick", irc.nick)
-            context_lines = self.registryValue("context_lines", msg.channel)
+            context_lines = self._bounded_context_lines(
+                self.registryValue("context_lines", msg.channel)
+            )
             context = ""
-            
+
             if context_lines > 0:
-                cache_key = msg.channel
+                cache_key = (msg.channel, context_lines)
                 now = time.time()
-                
+                should_read = False
+
                 with self.dict_lock:
-                    if cache_key in self.context_cache:
-                        cached_time, cached_context = self.context_cache[cache_key]
-                        if now - cached_time < self.context_cache_ttl:
-                            context = cached_context
-                        else:
-                            context = self._read_context(irc, channel, context_lines)
-                            self.context_cache[cache_key] = (now, context)
+                    for key, (cached_time, _) in list(self.context_cache.items()):
+                        if now - cached_time >= self.context_cache_ttl:
+                            self.context_cache.pop(key, None)
+                    cached = self.context_cache.get(cache_key)
+                    if cached is not None and now - cached[0] < self.context_cache_ttl:
+                        context = cached[1]
+                        self.context_cache.move_to_end(cache_key)
                     else:
-                        context = self._read_context(irc, channel, context_lines)
-                        self.context_cache[cache_key] = (now, context)
+                        self.context_cache.pop(cache_key, None)
+                        should_read = True
+
+                if should_read:
+                    # Disk access can be slow; never hold the shared dictionary lock
+                    # while opening or reading a channel log.
+                    loaded_context = self._read_context(irc, channel, context_lines)
+                    with self.dict_lock:
+                        now = time.time()
+                        cached = self.context_cache.get(cache_key)
+                        if cached is not None and now - cached[0] < self.context_cache_ttl:
+                            context = cached[1]
+                            self.context_cache.move_to_end(cache_key)
+                        else:
+                            context = loaded_context
+                            self.context_cache[cache_key] = (now, context)
+                            self.context_cache.move_to_end(cache_key)
+                            while len(self.context_cache) > MAX_CONTEXT_CACHE_ENTRIES:
+                                self.context_cache.popitem(last=False)
             
             timeout = self.registryValue("text_timeout", msg.channel) 
             text_model = self.registryValue("text_model", msg.channel) 
@@ -519,32 +646,40 @@ class Pollinations(callbacks.Plugin):
                 headers["Authorization"] = f"Bearer {api_token}"
             try:
                 response = self.image_session.get(
-                    image_url, timeout=timeout, allow_redirects=True, headers=headers
+                    image_url,
+                    timeout=timeout,
+                    allow_redirects=True,
+                    headers=headers,
+                    stream=True,
                 )
             except requests.exceptions.RequestException as e:
-                # Network/timeout/SSL error — log and fall back to the next model
-                # instead of letting the exception propagate (which would skip
-                # the fallback and surface as a generic "Network error").
+                # Network/timeout/SSL error — log and fall back to the next model.
                 self.log.warning(f"Image request failed (model={m}): {repr(e)}")
                 return None
-            self.log.info(
-                f"Response status: {response.status_code}, "
-                f"Content-Type: {response.headers.get('Content-Type', 'unknown')}"
-            )
-            if response.status_code == 200:
-                content_type = response.headers.get("Content-Type", "")
-                if content_type.startswith("image/"):
-                    return response.url
-                # 200 but not an image — log body for diagnosis
-                body = response.text[:300] if response.text else ""
-                self.log.warning(f"Non-image 200 response (model={m}): {body}")
-                return f"image://Generated invalid image, try different prompt"
-            else:
-                body = response.text[:300] if response.text else ""
+
+            try:
+                self.log.info(
+                    f"Response status: {response.status_code}, "
+                    f"Content-Type: {response.headers.get('Content-Type', 'unknown')}"
+                )
+                if response.status_code == 200:
+                    content_type = response.headers.get("Content-Type", "")
+                    if content_type.startswith("image/"):
+                        # The caller only needs the redirected URL, not image bytes.
+                        return response.url
+                    body = self._read_response_preview(response)
+                    self.log.warning(f"Non-image 200 response (model={m}): {body}")
+                    return "image://Generated invalid image, try different prompt"
+
+                body = self._read_response_preview(response)
                 self.log.warning(
                     f"Image API error {response.status_code} (model={m}): {body}"
                 )
                 return None
+            finally:
+                close = getattr(response, "close", None)
+                if close is not None:
+                    close()
 
         result = _attempt(model)
         if result is not None:
@@ -560,6 +695,33 @@ class Pollinations(callbacks.Plugin):
 
         return f"image://Error: image generation failed for model '{model}'"
 
+    @staticmethod
+    def _read_response_preview(response):
+        """Read only a small response-body prefix for bounded diagnostics.
+
+        Requests/urllib3 normally decompresses gzip automatically, but a server
+        can return a gzip ``Content-Encoding`` that survives to the raw body.
+        Deflate it here when needed so error logs stay human-readable.
+        """
+        chunks = []
+        remaining = MAX_ERROR_BODY_BYTES
+        for chunk in response.iter_content(chunk_size=MAX_ERROR_BODY_BYTES):
+            if not chunk:
+                continue
+            piece = chunk[:remaining]
+            chunks.append(piece)
+            remaining -= len(piece)
+            if remaining == 0:
+                break
+        data = b"".join(chunks)
+        if response.headers.get("Content-Encoding", "").lower() in ("gzip", "x-gzip"):
+            try:
+                data = gzip.decompress(data)
+            except (OSError, EOFError):
+                # Already decompressed by requests, or not actually gzip.
+                pass
+        return data.decode("utf-8", errors="replace")
+
     image = wrap(image, ["text"])
 
     def models(self, irc, msg, args, model_type, category):
@@ -573,15 +735,22 @@ class Pollinations(callbacks.Plugin):
             irc.reply("Please specify the model type. Usage: models text [low|med|high] OR models image [low|med|high]", prefixNick=False)
             return
 
+        if not self.model_requests.acquire(blocking=False):
+            irc.reply("The model service is currently busy. Please try again shortly.", prefixNick=False)
+            return
+
         try:
             url = f"https://gen.pollinations.ai/{model_type}/models"
             response = self.session.get(url, timeout=5)
-            
-            if response.status_code != 200:
-                irc.reply(f"Error contacting the {model_type} API.", prefixNick=False)
-                return
-
-            data = response.json()
+            try:
+                if response.status_code != 200:
+                    irc.reply(f"Error contacting the {model_type} API.", prefixNick=False)
+                    return
+                data = response.json()
+            finally:
+                close = getattr(response, "close", None)
+                if close is not None:
+                    close()
             if not isinstance(data, list):
                 irc.reply("Unknown data format received.", prefixNick=False)
                 return
@@ -631,6 +800,8 @@ class Pollinations(callbacks.Plugin):
         except Exception as e:
             self.log.error(f"Error in models command: {e}")
             irc.reply("Internal error while fetching models.", prefixNick=False)
+        finally:
+            self.model_requests.release()
 
     # CORREÇÃO: "somethingWithoutSpaces" garante que o Limnoria apanha apenas uma palavra (text/image) e deixa o resto para a category
     models = wrap(models, [optional("somethingWithoutSpaces"), optional("text")])
